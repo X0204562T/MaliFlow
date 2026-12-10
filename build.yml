@@ -1,0 +1,408 @@
+name: Release MaliFlow Engine
+
+on:
+  push:
+    branches: [main]
+    paths: [maliflow.zip]
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: maliflow-release-main
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      NDK_VERSION: 27.2.12479018
+    outputs:
+      notes: ${{ steps.unpack.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /README.md
+            /.github/workflows/build.yml
+            /docs/assets/
+            /maliflow.zip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+      - name: Install SDK, NDK and host image tools
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-34' 'build-tools;34.0.0' "ndk;$NDK_VERSION" 'cmake;3.22.1'
+          py=/usr/bin/python3
+          if ! "$py" -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM; from PIL import Image, ImageOps' 2>/dev/null; then
+            python3 -m venv "$RUNNER_TEMP/maliflow-python"
+            py="$RUNNER_TEMP/maliflow-python/bin/python"
+            "$py" -m pip --disable-pip-version-check install --only-binary=:all: 'cryptography==46.0.3' 'Pillow==12.0.0'
+          fi
+          echo "MF_PYTHON=$py" >> "$GITHUB_ENV"
+      - name: Authenticate, check and extract the source bundle
+        id: unpack
+        env:
+          SOURCE_KEY: ${{ secrets.MALIFLOW_SOURCE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for file in maliflow.zip README.md .github/workflows/build.yml docs/assets/{banner,chip_emblem,app_icon}.png; do
+            test "$(git ls-tree "$GITHUB_SHA" -- "$file" | cut -d' ' -f1)" = 100644
+            test -f "$file" && test ! -L "$file"
+          done
+          "$MF_PYTHON" - <<'PY'
+          import base64, io, os, shutil, stat, unicodedata, zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from PIL import Image, ImageOps
+
+          MiB = 1024**2
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def checked(archive):
+              members = archive.infolist()
+              require(0 < len(members) <= 20000, "Invalid archive entry count")
+              paths, seen, result, total = {}, set(), [], 0
+              for info in members:
+                  name = info.orig_filename
+                  require(name == info.filename and "\\" not in name and ":" not in name and
+                          len(name) <= 1024 and not any(ord(c) < 32 or ord(c) == 127 for c in name),
+                          "Invalid archive pathname")
+                  directory = info.is_dir()
+                  parts = (name[:-1] if directory else name).split("/")
+                  require(len(parts) <= 64 and all(p not in ("", ".", "..") and p.casefold() != ".git"
+                          and len(p.encode("utf-8")) <= 255 for p in parts), "Unsafe archive path")
+                  kind = stat.S_IFMT(info.external_attr >> 16)
+                  require(kind in (0, stat.S_IFDIR if directory else stat.S_IFREG) and
+                          not info.flag_bits & 1 and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
+                          "Unsupported link, special file or ZIP encoding")
+                  require(info.file_size <= 256 * MiB and (not directory or info.file_size == 0),
+                          "Archive entry exceeds its limit")
+                  total += info.file_size
+                  require(total <= 512 * MiB, "Archive exceeds expanded-size limit")
+                  for i in range(1, len(parts) + 1):
+                      prefix = "/".join(parts[:i])
+                      key = unicodedata.normalize("NFC", prefix).casefold()
+                      entry = (prefix, i < len(parts) or directory)
+                      require(paths.setdefault(key, entry) == entry, "Conflicting archive members")
+                  require(key not in seen, "Duplicate archive member")
+                  seen.add(key)
+                  result.append((parts, info))
+              return result
+
+          archive_file = Path("maliflow.zip")
+          require(0 < archive_file.stat().st_size <= 256 * MiB, "Invalid source ZIP size")
+          with zipfile.ZipFile(archive_file) as outer:
+              entries = checked(outer)
+              encrypted = any(info.filename == "source.aesgcm" for _, info in entries)
+              payload = None
+              if encrypted:
+                  require(len(entries) == 1, "Encrypted envelope must contain only source.aesgcm")
+                  blob = outer.read(entries[0][1])
+                  try:
+                      key = base64.b64decode("".join(os.environ.get("SOURCE_KEY", "").split()), validate=True)
+                      require(len(key) == 32 and len(blob) >= 28, "Invalid AES-256 envelope or missing source key")
+                      payload = AESGCM(key).decrypt(blob[:12], blob[12:], b"MaliFlow source v1")
+                  except Exception:
+                      raise SystemExit("Source bundle authentication failed") from None
+          root = Path("/tmp/maliflow_src")
+          root.mkdir(mode=0o700)
+          with zipfile.ZipFile(io.BytesIO(payload) if encrypted else archive_file) as source:
+              entries = checked(source)
+              names = {info.filename for _, info in entries if not info.is_dir()}
+              prefix = 0
+              if "settings.gradle.kts" not in names:
+                  roots = {parts[0] for parts, _ in entries}
+                  require(len(roots) == 1 and next(iter(roots)) + "/settings.gradle.kts" in names,
+                          "Expected a Gradle project at the top level or in one enclosing directory")
+                  prefix = 1
+              for parts, info in entries:
+                  dest = root.joinpath(*parts[prefix:])
+                  if info.is_dir():
+                      dest.mkdir(parents=True, exist_ok=True)
+                      continue
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  written = 0
+                  with source.open(info) as inp, dest.open("xb") as out:
+                      while block := inp.read(MiB):
+                          written += len(block)
+                          require(written <= info.file_size, "Archive member exceeded declared size")
+                          out.write(block)
+                  require(written == info.file_size, "Truncated archive member")
+          for path in ("app/build.gradle.kts", "tools/package_module.py", "magisk-module/module.prop",
+                       "native-vulkan-layer/layer/tests/run.sh", "native-vulkan-layer/diagnostic-collector/tests/anomalies_test.cpp"):
+              require((root / path).is_file(), "Missing build input " + path)
+
+          artwork = Path("docs/assets/app_icon.png")
+          target = root / artwork
+          target.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(artwork, target)
+          with Image.open(artwork) as image:
+              require(image.format == "PNG" and max(image.size) <= 4096, "Invalid public launcher PNG")
+              for density, px in (("mdpi",48),("hdpi",72),("xhdpi",96),("xxhdpi",144),("xxxhdpi",192)):
+                  dest = root / "app/src/main/res" / ("mipmap-" + density)
+                  dest.mkdir(parents=True, exist_ok=True)
+                  ImageOps.pad(image.convert("RGBA"), (px,px), method=Image.Resampling.LANCZOS,
+                               color=(0,0,0,0)).save(dest / "ic_launcher.png")
+          changelog = root / "CHANGELOG.md"
+          notes = ""
+          if changelog.is_file():
+              require(changelog.stat().st_size <= 64 * 1024, "CHANGELOG.md exceeds release-body limit")
+              content = changelog.read_text(encoding="utf-8")
+              if content.strip():
+                  notes = base64.b64encode(content.encode()).decode("ascii")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("notes=" + notes, file=output)
+          PY
+      - name: Test and build the arm64 APK and module
+        working-directory: /tmp/maliflow_src
+        run: |
+          set -euo pipefail
+          private="$RUNNER_TEMP/maliflow-private"
+          mkdir -m 700 -p "$private/out" "$private/shader-summary"
+          exec 3>&2
+          trap 'echo "::error::Native tests, APK build or Magisk packaging failed." >&3' ERR
+          exec >"$private/build.log" 2>&1
+          bash native-vulkan-layer/layer/tests/run.sh "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+          c++ -std=c++17 -Wall -Wextra -Inative-vulkan-layer native-vulkan-layer/diagnostic-collector/tests/anomalies_test.cpp -o "$private/anomalies"
+          "$private/anomalies"
+          gradle --no-daemon --console=plain :app:assembleRelease
+          collector=$(find app/.cxx app/build -name maliflow-logd -type f -print -quit)
+          log=$(find app/.cxx app/build -name metrics_full.shader.log -type f -print -quit)
+          test -n "$collector" && test -n "$log"
+          for variant in {metrics,pyramid,flow,mask,spatial}_{full,half} {classify,capture,warp}_full flow_{full,half}_vote; do
+            test "$(head -n 1 "$(dirname "$log")/$variant.shader.log")" = "$variant glslc exit=0"
+            echo "$variant glslc exit=0" > "$private/shader-summary/$variant.shader.log"
+          done
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$private/out/companion.apk"
+          python3 tools/package_module.py --apk "$private/out/companion.apk" --collector "$collector" \
+            --shader-logs "$private/shader-summary" --output "$private/out/module.zip"
+      - name: Pass compiled candidates to the signing runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaliFlow-candidates-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/maliflow-private/out/companion.apk
+            ${{ runner.temp }}/maliflow-private/out/module.zip
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Remove extracted sources and private build outputs
+        if: always()
+        run: rm -rf -- /tmp/maliflow_src "$RUNNER_TEMP/maliflow-private" "$RUNNER_TEMP/maliflow-python"
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'build-tools;34.0.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: MaliFlow-candidates-${{ github.run_id }}
+          path: ${{ runner.temp }}/maliflow-private/out
+      - name: Validate candidates before signing
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import hashlib, os, stat, zipfile
+          from pathlib import Path
+          out = Path(os.environ["RUNNER_TEMP"]) / "maliflow-private/out"
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+          require({p.name for p in out.iterdir()} == {"companion.apk","module.zip"}, "Unexpected build outputs")
+          for path in out.iterdir():
+              info = path.lstat()
+              require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size < 384 * 1024**2,
+                      "Invalid candidate file")
+          libs = ("libVkLayer_NML_MaliFlow.so","libGLES_maliflow.so","libmaliflow_jni.so")
+          app_libs = {"lib/arm64-v8a/" + lib for lib in libs}
+          apk_member = "system/app/MaliFlow/MaliFlow.apk"
+          expected = {"customize.sh","post-fs-data.sh","service.sh","profile.sh","target.sh","uninstall.sh","module.prop",
+                      "META-INF/com/google/android/update-binary","META-INF/com/google/android/updater-script",
+                      "bin/maliflow-logd","system/etc/vulkan/implicit_layer.d/VkLayer_NML_MaliFlow.json",
+                      "system/lib64/" + libs[0], "shader-build.log", "docs/assets/app_icon.png", apk_member}
+          expected.update("system/app/MaliFlow/lib/arm64/" + lib for lib in libs)
+          def check_entries(z, max_entries):
+              entries = z.infolist()
+              require(0 < len(entries) <= max_entries and sum(i.file_size for i in entries) < 768 * 1024**2,
+                      "Candidate archive exceeds limits")
+              names = set()
+              for i in entries:
+                  path = i.filename.rstrip("/")
+                  require(i.orig_filename == i.filename and i.filename not in names and "\\" not in path and
+                          ":" not in path and all(p not in ("", ".", "..") for p in path.split("/")) and
+                          stat.S_IFMT(i.external_attr >> 16) in (0,stat.S_IFREG,stat.S_IFDIR) and
+                          not i.flag_bits & 1 and i.compress_type in (zipfile.ZIP_DEFLATED,zipfile.ZIP_STORED),
+                          "Unsafe candidate ZIP member")
+                  names.add(i.filename)
+              require(z.testzip() is None, "Candidate CRC mismatch")
+              return names
+          with zipfile.ZipFile(out/"companion.apk") as apk, zipfile.ZipFile(out/"module.zip") as module:
+              names = check_entries(apk, 25000)
+              require({"AndroidManifest.xml","classes.dex"} <= names and
+                      {n for n in names if n.startswith("lib/") and not n.endswith("/")} == app_libs,
+                      "Unexpected APK payload or ABI")
+              forbidden = (".cpp",".cxx",".java",".kt",".kts",".hpp",".comp",".glsl",".zip",".jks",".keystore",".aab",".log")
+              require(not any(n.lower().endswith(forbidden) or n.rsplit("/",1)[-1].lower()=="mapping.txt" for n in names),
+                      "Source, log, mapping or archive in APK")
+              require(check_entries(module, 64) == expected, "Unexpected Magisk module members")
+              with (out/"companion.apk").open("rb") as file, module.open(apk_member) as embedded:
+                  digest = lambda fh: hashlib.file_digest(fh, "sha256").digest()
+                  require(digest(file) == digest(embedded), "Different companion in module")
+              for lib in libs:
+                  data = apk.read("lib/arm64-v8a/" + lib)
+                  require(data[:6] == b"\x7fELF\x02\x01" and int.from_bytes(data[18:20],"little")==183 and
+                          data == module.read("system/app/MaliFlow/lib/arm64/"+lib), "Invalid arm64 library")
+                  if lib == libs[0]:
+                      require(data == module.read("system/lib64/"+lib), "Mismatched layer payload")
+              variants = {f"{s}_{p}" for s in ("metrics","pyramid","flow","mask","spatial") for p in ("full","half")}
+              variants.update(("classify_full","capture_full","warp_full","flow_full_vote","flow_half_vote"))
+              require(set(module.read("shader-build.log").decode().splitlines()) ==
+                      {v+" glslc exit=0" for v in variants}, "Unexpected diagnostic metadata")
+          PY
+      - name: Sign the release APK and embed it in the flashable ZIP
+        env:
+          KEY_B64: ${{ secrets.MALIFLOW_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.MALIFLOW_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.MALIFLOW_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MALIFLOW_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${KEY_B64:?Missing release keystore}" "${STORE_PASS:?Missing keystore password}"
+          : "${KEY_ALIAS:?Missing signing alias}" "${KEY_PASS:?Missing key password}"
+          private="$RUNNER_TEMP/maliflow-private"
+          release="$RUNNER_TEMP/maliflow-release"
+          mkdir -m 700 "$release"
+          key=$(mktemp "$private/keystore.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEY_B64" | tr -d '[:space:]' | base64 --decode > "$key"
+          unset KEY_B64
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          "$signer" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS \
+            --key-pass env:KEY_PASS --v4-signing-enabled false --out "$release/MaliFlow.apk" "$private/out/companion.apk"
+          "$signer" verify "$release/MaliFlow.apk"
+          python3 -I - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          from zipfile import ZipFile
+          root = Path(os.environ["RUNNER_TEMP"])
+          signed = root / "maliflow-release/MaliFlow.apk"
+          result = root / "maliflow-release/MaliFlow-Magisk-arm64.zip"
+          member = "system/app/MaliFlow/MaliFlow.apk"
+          with ZipFile(root / "maliflow-private/out/module.zip") as original, ZipFile(result,"w") as final:
+              for info in original.infolist():
+                  payload = signed.open("rb") if info.filename == member else original.open(info)
+                  with payload as src, final.open(info,"w") as dest:
+                      shutil.copyfileobj(src,dest)
+          with ZipFile(result) as final, final.open(member) as embedded, signed.open("rb") as apk:
+              if final.testzip() or hashlib.file_digest(embedded,"sha256").digest() != hashlib.file_digest(apk,"sha256").digest():
+                  raise SystemExit("Final Magisk ZIP verification failed")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MaliFlow-release-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/maliflow-release/MaliFlow.apk
+            ${{ runner.temp }}/maliflow-release/MaliFlow-Magisk-arm64.zip
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Remove signing files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/maliflow-private" "$RUNNER_TEMP/maliflow-release"
+
+  publish:
+    needs: [build, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /README.md
+            /.github/workflows/build.yml
+            /docs/assets/
+      - uses: actions/download-artifact@v4
+        with:
+          name: MaliFlow-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/maliflow-release
+      - name: Create and tag the parentless public tree
+        id: public
+        env:
+          NOTES_B64: ${{ needs.build.outputs.notes }}
+        run: |
+          set -euo pipefail
+          remote=$(git ls-remote --exit-code --heads origin refs/heads/main | cut -f1)
+          test "$remote" = "$GITHUB_SHA" || { echo "::error::main changed after this run was requested."; exit 1; }
+          files=(README.md .github/workflows/build.yml docs/assets/{banner,chip_emblem,app_icon}.png)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/maliflow-public.index"
+          git read-tree --empty
+          git ls-tree -rz "$GITHUB_SHA" -- "${files[@]}" | git update-index -z --index-info
+          tree=$(git write-tree)
+          diff -u <(printf '%s\n' "${files[@]}" | LC_ALL=C sort) <(git ls-tree -r --name-only "$tree" | LC_ALL=C sort)
+          test "$(git ls-tree -r "$tree" | cut -d' ' -f1 | sort -u)" = 100644
+          export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'
+          export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          GIT_AUTHOR_DATE=$(git show -s --format=%cI "$GITHUB_SHA")
+          export GIT_AUTHOR_DATE GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+          stamp=$(date -u -d "$GIT_AUTHOR_DATE" +%Y.%m.%d-%H%M%S)
+          tag="v${stamp}-${GITHUB_SHA:0:12}"
+          commit=$(git commit-tree "$tree" -m "MaliFlow Engine $tag")
+          test "$(git rev-list --parents -n1 "$commit")" = "$commit"
+          git push origin "$commit:refs/tags/$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if test -n "$NOTES_B64"; then
+            printf '%s' "$NOTES_B64" | base64 --decode > "$RUNNER_TEMP/maliflow-release-notes.md"
+            echo "notes=$RUNNER_TEMP/maliflow-release-notes.md" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.public.outputs.tag }}
+          target_commitish: ${{ steps.public.outputs.commit }}
+          name: MaliFlow Engine · ${{ steps.public.outputs.tag }}
+          body_path: ${{ steps.public.outputs.notes }}
+          generate_release_notes: ${{ steps.public.outputs.notes == '' }}
+          draft: false
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/maliflow-release/MaliFlow.apk
+            ${{ runner.temp }}/maliflow-release/MaliFlow-Magisk-arm64.zip
+      - name: Replace only main after release publication
+        env:
+          CLEAN_COMMIT: ${{ steps.public.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git push --force-with-lease="refs/heads/main:$GITHUB_SHA" origin "$CLEAN_COMMIT:refs/heads/main"
